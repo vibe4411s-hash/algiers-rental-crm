@@ -66,9 +66,9 @@ interface AppContextValue {
   createRental: (input: CreateRentalInput) => { ok: boolean; error?: string; rental?: Rental };
   startReservedRental: (rentalId: string) => void;
   returnRental: (input: ReturnRentalInput) => void;
-  addVehicle: (vehicle: Omit<Vehicle, 'id'>) => void;
-  updateVehicle: (vehicle: Vehicle) => void;
-  deleteVehicle: (vehicleId: string) => { ok: boolean; error?: string };
+  addVehicle: (vehicle: Omit<Vehicle, 'id'>) => Promise<void>;
+  updateVehicle: (vehicle: Vehicle) => Promise<void>;
+  deleteVehicle: (vehicleId: string) => Promise<{ ok: boolean; error?: string }>;
   addClient: (client: Omit<Client, 'id' | 'createdAt'>) => Client;
   updateClient: (client: Client) => void;
   toggleClientBlacklist: (clientId: string, isBlacklisted: boolean, reason?: string) => void;
@@ -83,8 +83,6 @@ interface AppContextValue {
     ignoreRentalId?: string
   ) => { available: boolean; conflict?: Rental };
 }
-
-// --- DB Row Mappers (camelCase <-> snake_case) ---
 
 function mapSettingsToRow(s: AgencySettings) {
   return {
@@ -342,10 +340,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           supabase.from('transactions').select('*'),
         ]);
 
+        const hasExistingSettings = Boolean(settingsRows);
         const hasExistingVehicles = Array.isArray(vehicleRows) && vehicleRows.length > 0;
         const hasExistingRentals = Array.isArray(rentalRows) && rentalRows.length > 0;
 
-        if (!hasExistingVehicles && !hasExistingRentals) {
+        if (!hasExistingSettings && !hasExistingVehicles && !hasExistingRentals) {
           const seed = createSeedData();
           await seedDatabaseIfEmpty(seed);
           if (active) {
@@ -490,10 +489,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updatedVehicle: Vehicle | null = isActiveNow
       ? {
-        ...vehicle,
-        status: 'Louée',
-        currentMileage: Math.max(vehicle.currentMileage, input.departureMileage),
-      }
+          ...vehicle,
+          status: 'Louée',
+          currentMileage: Math.max(vehicle.currentMileage, input.departureMileage),
+        }
       : null;
 
     setState((prev) => ({
@@ -594,10 +593,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updatedVehicle: Vehicle | null = vehicle
       ? {
-        ...vehicle,
-        currentMileage: Math.max(vehicle.currentMileage, input.returnMileage),
-        status: vehicle.status === 'Maintenance' ? 'Maintenance' : 'Disponible',
-      }
+          ...vehicle,
+          currentMileage: Math.max(vehicle.currentMileage, input.returnMileage),
+          status: vehicle.status === 'Maintenance' ? 'Maintenance' : 'Disponible',
+        }
       : null;
 
     setState((prev) => ({
@@ -625,24 +624,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     })();
   };
 
-  const addVehicle = (vehicle: Omit<Vehicle, 'id'>) => {
+  const addVehicle = async (vehicle: Omit<Vehicle, 'id'>) => {
     const newVehicle: Vehicle = { ...vehicle, id: generateId('veh') };
+    const { data, error } = await supabase
+      .from('vehicles')
+      .insert(mapVehicleToRow(newVehicle))
+      .select()
+      .single();
+
+    if (error) {
+      console.error('Supabase addVehicle error:', error);
+      alert(`Erreur ajout véhicule : ${error.message}`);
+      return;
+    }
+
+    const savedVehicle = data ? mapRowToVehicle(data) : newVehicle;
     setState((prev) => ({
       ...prev,
-      vehicles: [newVehicle, ...prev.vehicles],
+      vehicles: [savedVehicle, ...prev.vehicles],
     }));
-    void supabase.from('vehicles').insert(mapVehicleToRow(newVehicle));
   };
 
-  const updateVehicle = (vehicle: Vehicle) => {
+  const updateVehicle = async (vehicle: Vehicle) => {
+    const { error } = await supabase
+      .from('vehicles')
+      .upsert(mapVehicleToRow(vehicle));
+
+    if (error) {
+      console.error('Supabase updateVehicle error:', error);
+      alert(`Erreur mise à jour véhicule : ${error.message}`);
+      return;
+    }
+
     setState((prev) => ({
       ...prev,
       vehicles: prev.vehicles.map((v) => (v.id === vehicle.id ? vehicle : v)),
     }));
-    void supabase.from('vehicles').upsert(mapVehicleToRow(vehicle));
   };
 
-  const deleteVehicle: AppContextValue['deleteVehicle'] = (vehicleId) => {
+  const deleteVehicle: AppContextValue['deleteVehicle'] = async (vehicleId) => {
     const hasActiveRental = normalizedState.rentals.some(
       (r) => r.vehicleId === vehicleId && r.status !== 'Terminée'
     );
@@ -652,11 +672,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         error: 'Impossible de supprimer un véhicule ayant une location ou réservation active.',
       };
     }
+
+    await supabase.from('maintenance_records').delete().eq('vehicle_id', vehicleId);
+    await supabase.from('rentals').delete().eq('vehicle_id', vehicleId);
+
+    const { error } = await supabase.from('vehicles').delete().eq('id', vehicleId);
+    if (error) {
+      console.error('Supabase deleteVehicle error:', error);
+      alert(`Erreur suppression véhicule : ${error.message}`);
+      return { ok: false, error: error.message };
+    }
+
     setState((prev) => ({
       ...prev,
       vehicles: prev.vehicles.filter((v) => v.id !== vehicleId),
+      rentals: prev.rentals.filter((r) => r.vehicleId !== vehicleId),
+      maintenanceRecords: prev.maintenanceRecords.filter((m) => m.vehicleId !== vehicleId),
     }));
-    void supabase.from('vehicles').delete().eq('id', vehicleId);
     return { ok: true };
   };
 
@@ -693,10 +725,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clients: prev.clients.map((c) =>
         c.id === clientId
           ? {
-            ...c,
-            isBlacklisted,
-            blacklistReason: nextReason,
-          }
+              ...c,
+              isBlacklisted,
+              blacklistReason: nextReason,
+            }
           : c
       ),
     }));
@@ -737,18 +769,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updatedVehicle: Vehicle | null = vehicle
       ? {
-        ...vehicle,
-        currentMileage: Math.max(vehicle.currentMileage, input.mileageAtService),
-        lastOilChangeKm:
-          input.type === 'Vidange'
-            ? input.mileageAtService
-            : vehicle.lastOilChangeKm,
-        status: input.putVehicleInMaintenance
-          ? 'Maintenance'
-          : vehicle.status === 'Maintenance'
-            ? 'Disponible'
-            : vehicle.status,
-      }
+          ...vehicle,
+          currentMileage: Math.max(vehicle.currentMileage, input.mileageAtService),
+          lastOilChangeKm:
+            input.type === 'Vidange'
+              ? input.mileageAtService
+              : vehicle.lastOilChangeKm,
+          status: input.putVehicleInMaintenance
+            ? 'Maintenance'
+            : vehicle.status === 'Maintenance'
+              ? 'Disponible'
+              : vehicle.status,
+        }
       : null;
 
     setState((prev) => ({
